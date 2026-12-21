@@ -1,0 +1,42 @@
+name: Telegram iOS Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  environment-check:
+    runs-on: macos-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check macOS
+        run: sw_vers
+
+      - name: Check hardware
+        run: |
+          sysctl -n hw.memsize
+          sysctl -n hw.ncpu
+          df -h
+
+      - name: Check Xcode
+        run: |
+          xcodebuild -version
+          ls /Applications | grep Xcode
+
+      - name: Check Swift
+        run: swift --version
+
+      - name: Check simulators
+        run: xcrun simctl list runtimes
+
+      - name: Check Telegram source
+        run: |
+          git init Telegram-iOS
+          cd Telegram-iOS
+          git remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
+          git fetch --depth=1 origin 4334a025cfdfcbf10ed5d98d5f07914797e7c19f
+          git checkout FETCH_HEAD
+          cat versions.json

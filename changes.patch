@@ -1,0 +1,1730 @@
+diff --git a/submodules/ChatListUI/Sources/ChatContextMenus.swift b/submodules/ChatListUI/Sources/ChatContextMenus.swift
+index 0d32e7476be4e67bc845984ba052c9aa26c04ea5..9979725a584fdb24bc49986acf9e5e242ce009fe 100644
+--- a/submodules/ChatListUI/Sources/ChatContextMenus.swift
++++ b/submodules/ChatListUI/Sources/ChatContextMenus.swift
+@@ -17,6 +17,36 @@ import TelegramStringFormatting
+ import ChatTimerScreen
+ import NotificationPeerExceptionController
+ 
++// A folder can outlive the current page. Recheck membership before opening
++// a peer outside the page instead of trusting the persisted id.
++func chatSubfolderLookup(context: AccountContext, id: EnginePeer.Id, filter: ChatListFilter?, unreadOnly: Bool) -> Signal<ChatSubfolderMember?, NoError> {
++    return combineLatest(
++        context.engine.data.get(
++            TelegramEngine.EngineData.Item.Peer.Peer(id: id),
++            TelegramEngine.EngineData.Item.Messages.ChatListGroup(id: id)
++        ),
++        context.engine.data.get(
++            TelegramEngine.EngineData.Item.Peer.IsContact(id: id),
++            TelegramEngine.EngineData.Item.Peer.NotificationSettings(id: id),
++            TelegramEngine.EngineData.Item.NotificationSettings.Global(),
++            TelegramEngine.EngineData.Item.Messages.PeerReadCounters(id: id)
++        )
++    ) |> map { identity, details -> ChatSubfolderMember? in
++        let (candidate, group) = identity
++        let (contact, settings, global, counters) = details
++        guard let peer = candidate, let group, ChatSubfolderMember.eligible(peer) else { return nil }
++        if unreadOnly && !counters.isUnread { return nil }
++        if let filter, case let .filter(_, _, _, data) = filter {
++            let predicate = chatListFilterPredicate(filter: data, accountPeerId: context.account.peerId)
++            let muted = chatContextMenuPeerIsMuted(peer: peer, notificationSettings: settings, globalNotificationSettings: global)
++            guard predicate.includes(peer: peer._asPeer(), groupId: group._asGroup(), isRemovedFromTotalUnreadCount: muted, isUnread: counters.isUnread, isContact: contact, messageCounterResult: false) else { return nil }
++        } else if group != .root {
++            return nil
++        }
++        return ChatSubfolderMember(peer: peer, unread: max(0, Int(counters.count)))
++    }
++}
++
+ public func archiveContextMenuItems(context: AccountContext, group: EngineChatList.Group, chatListController: ChatListMenuHost?) -> Signal<[ContextMenuItem], NoError> {
+     let presentationData = context.sharedContext.currentPresentationData.with({ $0 })
+     let strings = presentationData.strings
+diff --git a/submodules/ChatListUI/Sources/ChatFolderDragCoordinator.swift b/submodules/ChatListUI/Sources/ChatFolderDragCoordinator.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..a62844f8dc8f9e5914e8c88034ffaf63cea219ff
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/ChatFolderDragCoordinator.swift
+@@ -0,0 +1,393 @@
++import Foundation
++import UIKit
++import Display
++import AsyncDisplayKit
++import AccountContext
++import TelegramCore
++import Postbox
++import SwiftSignalKit
++import TelegramUIPreferences
++import TelegramPresentationData
++
++// Both list backends share this state and the same local drag session. The host
++// exposes its *currently displayed* entries in display order (newest first).
++public protocol ChatSubfolderList: AnyObject {
++    var currentState: ChatListNodeState { get }
++    var chatListFilter: ChatListFilter? { get }
++    var isUnreadOnly: Bool { get }
++    var subfolderEntries: [ChatListNodeEntry] { get }
++    func updateState(_ f: (ChatListNodeState) -> ChatListNodeState)
++    func openSubfolderPeer(_ peer: EnginePeer)
++}
++
++// Keep the UIKit delegates private to ChatListUI. Neither backend owns a second
++// copy of the folder data. All UI closures capture the page/controller weakly.
++public final class ChatSubfolderBinding {
++    private let drag: ChatFolderDragCoordinator
++
++    public init(context: AccountContext, list: ChatSubfolderList, surface: UIView, interaction: ChatListNodeInteraction, container: @escaping () -> UIView?, nodeAt: @escaping (CGPoint) -> ListViewItemNode?, began: @escaping () -> Void = {}) {
++        self.drag = ChatFolderDragCoordinator(context: context, list: list, surface: surface, container: container, nodeAt: nodeAt, began: began)
++        interaction.subfolderDrag = self.drag
++        self.drag.bind()
++    }
++
++    public func activate(_ item: ListViewItem) -> Bool {
++        guard let item = item as? ChatSubfolderItem else { return false }
++        self.drag.open(item.row.folder.id)
++        return true
++    }
++
++    public func reloadScope() { self.drag.reloadScope() }
++    public func cancel() { self.drag.cancel() }
++}
++
++// Adapted from ChatFolderDrag.patch. One pair of interactions per list handles recycled rows.
++// Only localObject carries an identity. Never register a peer, title or message for export.
++final class ChatFolderDragCoordinator: NSObject, UIDragInteractionDelegate, UIDropInteractionDelegate {
++    private final class Payload {
++        weak var owner: ChatFolderDragCoordinator?
++        let peerId: Int64
++        let scope: String
++
++        init(owner: ChatFolderDragCoordinator, peerId: Int64, scope: String) {
++            self.owner = owner
++            self.peerId = peerId
++            self.scope = scope
++        }
++    }
++
++    private typealias Target = ChatSubfolderState.DropTarget
++
++    private let context: AccountContext
++    private weak var list: ChatSubfolderList?
++    private weak var surface: UIView?
++    private let container: () -> UIView?
++    private let nodeAt: (CGPoint) -> ListViewItemNode?
++    private let began: () -> Void
++    private weak var panel: ChatSubfolderPanel?
++    private var scope = ""
++    private var active: Payload?
++    private var hovered: Target?
++    private let highlight = UIView()
++    private let hint = UILabel()
++    private static let changed = Notification.Name("ChatListUI.subfoldersChanged.v1")
++
++    init(context: AccountContext, list: ChatSubfolderList, surface: UIView, container: @escaping () -> UIView?, nodeAt: @escaping (CGPoint) -> ListViewItemNode?, began: @escaping () -> Void) {
++        self.context = context
++        self.surface = surface
++        self.container = container
++        self.nodeAt = nodeAt
++        self.began = began
++        self.list = list
++        super.init()
++    }
++
++    deinit {
++        NotificationCenter.default.removeObserver(self)
++    }
++
++    func bind() {
++        guard let surface else { return }
++        reloadScope()
++        let drag = UIDragInteraction(delegate: self)
++        drag.isEnabled = true
++        surface.addInteraction(drag)
++        surface.addInteraction(UIDropInteraction(delegate: self))
++        highlight.isUserInteractionEnabled = false
++        hint.textAlignment = .right
++        hint.font = .systemFont(ofSize: 16, weight: .semibold)
++        hint.adjustsFontSizeToFitWidth = true
++        hint.minimumScaleFactor = 0.8
++        highlight.addSubview(hint)
++        highlight.clipsToBounds = true
++        highlight.layer.cornerRadius = 21
++        highlight.layer.borderWidth = 1.5
++        NotificationCenter.default.addObserver(self, selector: #selector(refresh(_:)), name: Self.changed, object: nil)
++        NotificationCenter.default.addObserver(self, selector: #selector(resigning(_:)), name: UIApplication.willResignActiveNotification, object: nil)
++    }
++
++    func reloadScope() {
++        guard let list else { return }
++        cancel()
++        let filter = list.chatListFilter.map { String($0.id) } ?? "all"
++        scope = "ChatListUI.subfolders.v1.\(context.account.id.int64).\(filter)"
++        setState(read() ?? ChatSubfolderState())
++    }
++
++    private func read() -> ChatSubfolderState? {
++        guard let data = UserDefaults.standard.data(forKey: scope) else { return ChatSubfolderState() }
++        guard let value = try? JSONDecoder().decode(ChatSubfolderState.self, from: data), value.valid else { return nil }
++        return value
++    }
++
++    private func setState(_ value: ChatSubfolderState) {
++        guard let list else { return }
++        let filterId = list.chatListFilter?.id
++        guard list.currentState.subfolders != value || list.currentState.subfolderFilterId != filterId else { return }
++        list.updateState { current in
++            var updated = current
++            updated.subfolders = value
++            updated.subfolderFilterId = filterId
++            return updated
++        }
++    }
++
++    @objc private func refresh(_ note: Notification) {
++        guard let key = note.object as? String, key == scope, let state = read() else { return }
++        if list?.currentState.subfolders != state {
++            cancel()
++            setState(state)
++        }
++    }
++
++    private var available: Bool {
++        guard let list, !list.currentState.editing, list.currentState.peerIdWithRevealedOptions == nil,
++              let window = surface?.window, container()?.window === window else { return false }
++        return list.currentState.subfolderFilterId == list.chatListFilter?.id
++    }
++
++    @discardableResult
++    func commit(_ operation: ChatSubfolderState.Operation) -> Bool {
++        guard available, let list, var next = read(), next == list.currentState.subfolders else { return false }
++        switch operation {
++        case let .create(source, target, _):
++            guard standalone(source) != nil, standalone(target) != nil else { return false }
++        case let .add(peer, to: id):
++            guard standalone(peer) != nil, next.folders.contains(where: { $0.id == id }) else { return false }
++        default:
++            break
++        }
++        guard next.apply(operation), next.valid, let data = try? JSONEncoder().encode(next) else { return false }
++        UserDefaults.standard.set(data, forKey: scope)
++        setState(next)
++        NotificationCenter.default.post(name: Self.changed, object: scope)
++        return true
++    }
++
++    var candidates: [ChatSubfolderMember] {
++        guard let list else { return [] }
++        let grouped = Set(list.currentState.subfolders.folders.flatMap { $0.members })
++        return list.subfolderEntries.compactMap { entry -> ChatSubfolderMember? in
++            guard case let .PeerEntry(data) = entry, data.subfolder == nil,
++                  let member = ChatSubfolderMember(data), !grouped.contains(member.id) else { return nil }
++            return member
++        }
++    }
++
++    private func standalone(_ id: Int64) -> ChatSubfolderMember? {
++        guard let list, list.currentState.subfolders.folder(containing: id) == nil else { return nil }
++        for entry in list.subfolderEntries {
++            if case let .PeerEntry(data) = entry, data.subfolder == nil, data.peer.peerId.toInt64() == id {
++                return ChatSubfolderMember(data)
++            }
++        }
++        return nil
++    }
++
++    func folder(_ id: UUID) -> ChatSubfolder? {
++        return list?.currentState.subfolders.folders.first { $0.id == id }
++    }
++
++    func members(_ folder: ChatSubfolder) -> [ChatSubfolderMember] {
++        guard let list else { return [] }
++        var lookup: [Int64: ChatSubfolderMember] = [:]
++        for entry in list.subfolderEntries {
++            guard case let .PeerEntry(data) = entry else { continue }
++            if let row = data.subfolder {
++                for member in row.members { lookup[member.id] = member }
++            } else if let member = ChatSubfolderMember(data) {
++                lookup[member.id] = member
++            }
++        }
++        return folder.members.compactMap { lookup[$0] }
++    }
++
++    func open(_ id: UUID) {
++        guard available, let host = container(), let list, let folder = folder(id), panel == nil else { return }
++        let sheet = ChatSubfolderPanel(coordinator: self, folder: folder, context: context, presentation: list.currentState.presentationData)
++        panel = sheet
++        sheet.show(in: host)
++    }
++
++    func resolve(_ peerId: Int64, folderId: UUID, completion: @escaping (ChatSubfolderMember) -> Void) {
++        guard available, let list, let sheet = panel, folder(folderId)?.members.contains(peerId) == true else { return }
++        if let group = folder(folderId), let current = members(group).first(where: { $0.id == peerId }) {
++            completion(current)
++            return
++        }
++        let filter = list.chatListFilter
++        let unread = list.isUnreadOnly
++        let _ = (chatSubfolderLookup(context: context, id: EnginePeer.Id(peerId), filter: filter, unreadOnly: unread)
++        |> take(1)
++        |> deliverOnMainQueue).startStandalone(next: { [weak self, weak sheet] result in
++            guard let self, let sheet, sheet === self.panel, sheet.superview != nil, self.available,
++                  let list = self.list, list.chatListFilter == filter, list.isUnreadOnly == unread,
++                  self.folder(folderId)?.members.contains(peerId) == true, let result else { return }
++            completion(result)
++        })
++    }
++
++    func enter(_ peerId: Int64, folderId: UUID) {
++        resolve(peerId, folderId: folderId) { [weak self] member in
++            self?.panel?.close()
++            self?.list?.openSubfolderPeer(member.peer)
++        }
++    }
++
++    private func peerId(_ row: ChatListItemNode) -> Int64? {
++        guard let item = row.item, !item.editing, !item.hasActiveRevealControls,
++              item.peerSelection == nil, case .chatList = item.index,
++              case let .peer(data) = item.content, data.threadInfo == nil, data.promoInfo == nil,
++              !data.isSpam, !data.isSideListAllThreadsItem, let peer = data.peer.peer, ChatSubfolderMember.eligible(peer) else { return nil }
++        return peer.id.toInt64()
++    }
++
++    func canLift(_ row: ChatListItemNode, at point: CGPoint) -> Bool {
++        guard panel == nil, available, row.avatarNode.isNodeLoaded,
++              row.avatarNode.view.convert(row.avatarNode.view.bounds, to: row.view).contains(point),
++              let id = peerId(row) else { return false }
++        return standalone(id) != nil
++    }
++
++    private func hit(_ point: CGPoint) -> ListViewItemNode? {
++        guard let surface, surface.bounds.contains(point), let window = surface.window,
++              let view = window.hitTest(surface.convert(point, to: window), with: nil),
++              view === surface || view.isDescendant(of: surface) else { return nil }
++        return nodeAt(point)
++    }
++
++    func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
++        guard let list, let surface else { return [] }
++        let point = session.location(in: surface)
++        guard let row = hit(point) as? ChatListItemNode, canLift(row, at: surface.convert(point, to: row.view)),
++              let id = peerId(row), let member = standalone(id) else { return [] }
++        let payload = Payload(owner: self, peerId: id, scope: scope)
++        active = payload
++        began()
++        let item = UIDragItem(itemProvider: NSItemProvider())
++        item.localObject = payload
++        let presentation = list.currentState.presentationData
++        let label = member.name(presentation)
++        let image = row.avatarNode.view.snapshotView(afterScreenUpdates: false)
++        item.previewProvider = {
++            let pill = UIView(frame: CGRect(x: 0, y: 0, width: 200, height: 62))
++            pill.backgroundColor = presentation.theme.chatList.itemBackgroundColor
++            pill.layer.cornerRadius = 22
++            pill.clipsToBounds = true
++            image?.frame = CGRect(x: 7, y: 7, width: 48, height: 48)
++            if let image { pill.addSubview(image) }
++            let name = UILabel(frame: CGRect(x: 64, y: 0, width: 124, height: 62))
++            name.font = .systemFont(ofSize: 16, weight: .semibold)
++            name.textColor = presentation.theme.chatList.titleColor
++            name.text = label
++            pill.addSubview(name)
++            return UIDragPreview(view: pill)
++        }
++        return [item]
++    }
++
++    func dragInteraction(_ interaction: UIDragInteraction, previewForLifting item: UIDragItem, session: UIDragSession) -> UITargetedDragPreview? {
++        guard let surface, let row = hit(session.location(in: surface)) as? ChatListItemNode,
++              let payload = item.localObject as? Payload, peerId(row) == payload.peerId else { return nil }
++        return UITargetedDragPreview(view: row.avatarNode.view)
++    }
++
++    func dragInteraction(_ interaction: UIDragInteraction, sessionAllowsMoveOperation session: UIDragSession) -> Bool {
++        return true
++    }
++
++    func dragInteraction(_ interaction: UIDragInteraction, sessionIsRestrictedToDraggingApplication session: UIDragSession) -> Bool {
++        return true
++    }
++
++    func dragInteraction(_ interaction: UIDragInteraction, session: UIDragSession, didEndWith operation: UIDropOperation) {
++        if let value = session.items.first?.localObject as? Payload, value === active {
++            active = nil
++            clearTarget()
++        }
++    }
++
++    private func payload(_ session: UIDropSession) -> Payload? {
++        guard available, panel == nil, session.localDragSession != nil, session.items.count == 1,
++              let value = session.items.first?.localObject as? Payload, value === active,
++              value.owner === self, value.scope == scope, standalone(value.peerId) != nil else { return nil }
++        return value
++    }
++
++    private func destination(_ session: UIDropSession, _ value: Payload) -> (Target, ListViewItemNode)? {
++        guard let surface, let node = hit(session.location(in: surface)) else { return nil }
++        if let row = node as? ChatSubfolderItemNode, let group = row.row?.folder, folder(group.id) == group {
++            return (.folder(group.id), node)
++        }
++        if let row = node as? ChatListItemNode, let id = peerId(row), id != value.peerId, standalone(id) != nil {
++            return (.peer(id), node)
++        }
++        return nil
++    }
++
++    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
++        return payload(session) != nil
++    }
++
++    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
++        guard let list, let value = payload(session), let (target, node) = destination(session, value) else {
++            clearTarget()
++            return UIDropProposal(operation: .cancel)
++        }
++        let theme = list.currentState.presentationData.theme
++        let color = theme.list.itemAccentColor
++        highlight.frame = node.view.bounds.insetBy(dx: 4, dy: 3)
++        hint.frame = CGRect(x: 76, y: 2, width: max(0, highlight.bounds.width - 90), height: max(0, highlight.bounds.height - 4))
++        if target != hovered || highlight.superview !== node.view {
++            highlight.removeFromSuperview()
++            hovered = target
++            switch target {
++            case .peer:
++                hint.text = SubfolderText.create
++            case let .folder(id):
++                hint.text = SubfolderText.addTo(folder(id)?.title ?? "")
++            }
++            // Keep the target's avatar visible while replacing the text with the drop action.
++            highlight.backgroundColor = color.withAlphaComponent(0.13)
++            hint.backgroundColor = theme.chatList.itemBackgroundColor
++            hint.textColor = color
++            hint.layer.cornerRadius = 14
++            hint.clipsToBounds = true
++            highlight.layer.borderColor = color.cgColor
++            node.view.addSubview(highlight)
++            UISelectionFeedbackGenerator().selectionChanged()
++            highlight.alpha = 0
++            UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.15) { self.highlight.alpha = 1 }
++        }
++        return UIDropProposal(operation: .move)
++    }
++
++    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
++        defer { clearTarget() }
++        guard let list, let value = payload(session), let (target, node) = destination(session, value),
++              highlight.superview === node.view,
++              let operation = list.currentState.subfolders.drop(source: value.peerId, hovered: hovered, released: target, title: SubfolderText.newFolder) else { return }
++        if commit(operation) {
++            active = nil
++            UIImpactFeedbackGenerator(style: .light).impactOccurred()
++        }
++    }
++
++    func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: UIDropSession) { clearTarget() }
++    func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd session: UIDropSession) { clearTarget() }
++
++    private func clearTarget() {
++        hovered = nil
++        highlight.removeFromSuperview()
++    }
++
++    @objc private func resigning(_ notification: Notification) {
++        cancel()
++    }
++
++    func cancel() {
++        active = nil
++        clearTarget()
++        panel?.close()
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/ChatListContainerItemNode.swift b/submodules/ChatListUI/Sources/ChatListContainerItemNode.swift
+index bca3e8af5e14eec6b59d039273c02b8f1520c260..1672c1f82105869fba7504c15b3cfce996e689e9 100644
+--- a/submodules/ChatListUI/Sources/ChatListContainerItemNode.swift
++++ b/submodules/ChatListUI/Sources/ChatListContainerItemNode.swift
+@@ -97,6 +97,10 @@ final class ChatListContainerItemNode: ASDisplayNode {
+         super.init()
+         
+         self.addSubnode(self.listNode)
++        if let controller, case .chatList(groupId: .root) = location, case .chatList = chatListMode,
++           !isInlineMode, !previewing, !controller.isSideList {
++            self.listNode.enableSubfolders(context: context, controller: controller)
++        }
+         self.view.addSubview(self.edgeEffectView)
+         
+         self.listNode.isEmptyUpdated = { [weak self] isEmptyState, _, transition in
+diff --git a/submodules/ChatListUI/Sources/ChatListController.swift b/submodules/ChatListUI/Sources/ChatListController.swift
+index 044aa75575c1c99de0ccec2c298fe2c91223b199..2f269f8fb8fe1e3ff7d064f2ef3c4b9f60b985cf 100644
+--- a/submodules/ChatListUI/Sources/ChatListController.swift
++++ b/submodules/ChatListUI/Sources/ChatListController.swift
+@@ -123,6 +123,15 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+         return self.chatListDisplayNode.navigationBarView.view as? ChatListNavigationBar.View
+     }
+ 
++    func canGroupChats(in list: ChatListNode) -> Bool {
++        guard self.isNodeLoaded, self.view.window != nil else { return false }
++        let node = self.chatListDisplayNode
++        return node.mainContainerNode.currentItemNode === list && !node.isEditing
++            && !node.isReorderingFilters && node.searchDisplayController == nil
++            && node.inlineStackContainerNode == nil && !node.mainContainerNode.isSwitchingCurrentItemFilterByDragging
++            && !list.currentState.editing && list.currentState.peerIdWithRevealedOptions == nil
++    }
++
+     private var chatListDisplayNode: ChatListControllerNode {
+         return super.displayNode as! ChatListControllerNode
+     }
+@@ -2757,6 +2766,7 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+     
+     override public func viewWillDisappear(_ animated: Bool) {
+         super.viewWillDisappear(animated)
++        self.chatListDisplayNode.mainContainerNode.currentItemNode.subfolderDrag?.cancel()
+         self.isOnScreenForListViews = false
+         self.updateListViewsNode()
+         
+diff --git a/submodules/ChatListUI/Sources/ChatSubfolderItem.swift b/submodules/ChatListUI/Sources/ChatSubfolderItem.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..57e4679774fb5f3c498576111251695d4b4b6bce
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/ChatSubfolderItem.swift
+@@ -0,0 +1,222 @@
++import Foundation
++import UIKit
++import AsyncDisplayKit
++import Display
++import SwiftSignalKit
++import TelegramCore
++import TelegramPresentationData
++import AccountContext
++import AvatarNode
++import Postbox
++import LocalizedPeerData
++import PresentationDataUtils
++import TelegramStringFormatting
++
++struct ChatSubfolderMember: Equatable {
++    let peer: EnginePeer
++    let unread: Int
++    private var previewSource: (EngineRenderedPeer, EngineMessage)?
++
++    static func == (lhs: Self, rhs: Self) -> Bool {
++        return lhs.peer == rhs.peer && lhs.unread == rhs.unread &&
++            lhs.previewSource?.1.id == rhs.previewSource?.1.id &&
++            lhs.previewSource?.1.stableVersion == rhs.previewSource?.1.stableVersion
++    }
++    var id: Int64 { return peer.id.toInt64() }
++
++    static func eligible(_ peer: EnginePeer) -> Bool {
++        return !peer.isDeleted && peer.id.namespace != Namespaces.Peer.SecretChat
++    }
++
++    init(peer: EnginePeer, unread: Int) {
++        self.peer = peer
++        self.unread = unread
++    }
++
++    init?(_ entry: ChatListNodeEntry.PeerEntryData) {
++        guard case .chatList = entry.index, entry.threadInfo == nil, entry.promoInfo == nil,
++              !entry.isSpam, !entry.isSideListAllThreadsItem, !entry.editing,
++              let peer = entry.peer.peer, Self.eligible(peer) else { return nil }
++        self.peer = peer
++        self.unread = max(0, Int(entry.readState?.count ?? 0))
++        if let message = entry.messages.last {
++            self.previewSource = (entry.peer, message)
++        }
++    }
++
++    // Format only visible cells using Telegram's own content restrictions.
++    // A plain label cannot draw spoiler masks. Omit the preview in that case.
++    func preview(context: AccountContext, presentation: ChatListPresentationData) -> String? {
++        guard let (rendered, message) = previewSource else { return nil }
++        let result = chatListItemStrings(strings: presentation.strings, nameDisplayOrder: presentation.nameDisplayOrder, dateTimeFormat: presentation.dateTimeFormat, contentSettings: context.currentContentSettings.with { $0 }, messages: [message], chatPeer: rendered, accountPeerId: context.account.peerId)
++        guard result.spoilers?.isEmpty != false, !result.messageText.isEmpty else { return nil }
++        return result.messageText.replacingOccurrences(of: "\n", with: " ")
++    }
++
++    func name(_ presentation: ChatListPresentationData) -> String {
++        return peer.displayTitle(strings: presentation.strings, displayOrder: presentation.nameDisplayOrder)
++    }
++}
++
++struct ChatSubfolderRow: Equatable {
++    let folder: ChatSubfolder
++    let members: [ChatSubfolderMember]
++
++    // Entries are ordered oldest first. Keep the newest eligible index for sorting
++    // and paging, but give the folder its own stable id and a different ListViewItem.
++    static func project(_ entries: [ChatListNodeEntry], using state: ChatSubfolderState) -> [ChatListNodeEntry] {
++        var byPeer: [Int64: (Int, ChatSubfolderMember)] = [:]
++        for (index, entry) in entries.enumerated() {
++            if case let .PeerEntry(data) = entry, let member = ChatSubfolderMember(data) {
++                byPeer[member.id] = (index, member)
++            }
++        }
++        var result: [ChatListNodeEntry?] = entries.map { Optional($0) }
++        for placement in state.placements(byPeer.mapValues({ $0.0 })) {
++            guard case var .PeerEntry(data) = entries[placement.anchor] else { continue }
++            for index in placement.hidden { result[index] = nil }
++            let members = placement.folder.members.compactMap { byPeer[$0]?.1 }
++            data.subfolder = ChatSubfolderRow(folder: placement.folder, members: members)
++            result[placement.anchor] = .PeerEntry(data)
++        }
++        return result.compactMap { $0 }
++    }
++}
++
++final class ChatSubfolderItem: ListViewItem {
++    var neighborDescriptor: AnyEquatable { return AnyEquatable.noNeighborInfluence }
++    let selectable = true
++    let approximateHeight: CGFloat = 76
++    let context: AccountContext
++    let presentation: ChatListPresentationData
++    let row: ChatSubfolderRow
++    private let interaction: ChatListNodeInteraction
++
++    init(context: AccountContext, presentation: ChatListPresentationData, row: ChatSubfolderRow, interaction: ChatListNodeInteraction) {
++        self.context = context
++        self.presentation = presentation
++        self.row = row
++        self.interaction = interaction
++    }
++
++    func selected(listView: ListView) {
++        listView.clearHighlightAnimated(true)
++        interaction.subfolderDrag?.open(row.folder.id)
++    }
++
++    func layout(_ params: ListViewItemLayoutParams) -> ListViewItemNodeLayout {
++        return ListViewItemNodeLayout(contentSize: CGSize(width: params.width, height: 76), insets: .zero)
++    }
++
++    func nodeConfiguredForParams(async: @escaping (@escaping () -> Void) -> Void, params: ListViewItemLayoutParams, synchronousLoads: Bool, neighbors: ListViewItemNeighbors, completion: @escaping (ListViewItemNode, @escaping () -> (Signal<Void, NoError>?, (ListViewItemApply) -> Void)) -> Void) {
++        Queue.mainQueue().async {
++            let node = ChatSubfolderItemNode()
++            node.contentSize = self.layout(params).contentSize
++            node.insets = .zero
++            completion(node, { (nil, { _ in node.configure(self, params) }) })
++        }
++    }
++
++    func updateNode(async: @escaping (@escaping () -> Void) -> Void, node: @escaping () -> ListViewItemNode, params: ListViewItemLayoutParams, neighbors: ListViewItemNeighbors, animation: ListViewItemUpdateAnimation, completion: @escaping (ListViewItemNodeLayout, @escaping (ListViewItemApply) -> Void) -> Void) {
++        Queue.mainQueue().async {
++            let target = node() as? ChatSubfolderItemNode
++            completion(self.layout(params), { _ in target?.configure(self, params) })
++        }
++    }
++}
++
++final class ChatSubfolderItemNode: ListViewItemNode {
++    private(set) var row: ChatSubfolderRow?
++    private let titleLabel = UILabel()
++    private let subtitle = UILabel()
++    private let countLabel = UILabel()
++    private let badge = UILabel()
++    private let tint = UIView()
++    private let icon = UIImageView(image: UIImage(systemName: "folder.fill"))
++    private let mosaic = UIView()
++    private let plus = UILabel()
++    private let avatars = (0..<4).map { _ in AvatarNode(font: avatarPlaceholderFont(size: 10)) }
++
++    required init() {
++        super.init(layerBacked: false)
++        self.isAccessibilityElement = true
++        self.accessibilityTraits = .button
++        for child in [tint, mosaic, icon, titleLabel, subtitle, countLabel, badge] {
++            child.isUserInteractionEnabled = false
++            self.view.addSubview(child)
++        }
++        tint.layer.cornerRadius = 21
++        tint.layer.cornerCurve = .continuous
++        icon.contentMode = .scaleAspectFit
++        mosaic.layer.cornerRadius = 18
++        titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
++        subtitle.font = .systemFont(ofSize: 15)
++        countLabel.font = .systemFont(ofSize: 13, weight: .medium)
++        badge.font = .systemFont(ofSize: 13, weight: .semibold)
++        badge.textAlignment = .center
++        badge.layer.cornerRadius = 10
++        badge.clipsToBounds = true
++        for avatar in avatars { mosaic.addSubview(avatar.view) }
++        plus.text = "+"
++        plus.font = .systemFont(ofSize: 21, weight: .medium)
++        plus.textAlignment = .center
++        mosaic.addSubview(plus)
++    }
++
++    override func layoutForParams(_ params: ListViewItemLayoutParams, item: ListViewItem, neighbors: ListViewItemNeighbors) {
++        if let folder = item as? ChatSubfolderItem { configure(folder, params) }
++    }
++
++    func configure(_ item: ChatSubfolderItem, _ params: ListViewItemLayoutParams) {
++        let theme = item.presentation.theme
++        let color = theme.list.itemAccentColor
++        let data = item.row
++        self.row = data
++        self.contentSize = item.layout(params).contentSize
++        self.insets = .zero
++        self.backgroundColor = theme.chatList.itemBackgroundColor
++        let left = params.leftInset + 10
++        let right = params.width - params.rightInset - 13
++        let x = left + 70
++        mosaic.frame = CGRect(x: left, y: 8, width: 60, height: 60)
++        mosaic.backgroundColor = color.withAlphaComponent(0.12)
++        plus.textColor = color
++        plus.isHidden = true
++        for (i, avatar) in avatars.enumerated() {
++            let frame = CGRect(x: 4 + (i % 2) * 27, y: 4 + (i / 2) * 27, width: 25, height: 25)
++            avatar.frame = frame
++            avatar.isHidden = i >= data.members.count
++            if i < data.members.count {
++                avatar.setPeer(context: item.context, theme: theme, peer: data.members[i].peer, overrideImage: nil, emptyColor: theme.list.mediaPlaceholderColor, synchronousLoad: false)
++            } else if i == data.members.count {
++                plus.frame = frame
++                plus.isHidden = false
++            }
++        }
++        tint.backgroundColor = color.withAlphaComponent(theme.overallDarkAppearance ? 0.16 : 0.08)
++        tint.frame = CGRect(x: params.leftInset + 4, y: 3, width: max(0, params.width - params.leftInset - params.rightInset - 8), height: 70)
++        icon.tintColor = color
++        icon.frame = CGRect(x: x, y: 15, width: 18, height: 18)
++        titleLabel.text = data.folder.title
++        titleLabel.textColor = theme.chatList.titleColor
++        countLabel.textColor = color
++        countLabel.text = SubfolderText.count(data.folder.members.count)
++        countLabel.sizeToFit()
++        countLabel.frame = CGRect(x: right - countLabel.bounds.width, y: 13, width: countLabel.bounds.width, height: 22)
++        titleLabel.frame = CGRect(x: x + 23, y: 12, width: max(0, countLabel.frame.minX - x - 29), height: 23)
++        let unread = data.members.reduce(0) { $0 + $1.unread }
++        badge.text = String(unread)
++        badge.textColor = theme.chatList.unreadBadgeActiveTextColor
++        badge.backgroundColor = theme.chatList.unreadBadgeActiveBackgroundColor
++        badge.isHidden = unread == 0
++        badge.sizeToFit()
++        let w = unread > 0 ? max(20, badge.bounds.width + 10) : 0
++        badge.frame = CGRect(x: right - w, y: 41, width: w, height: 20)
++        subtitle.textColor = theme.chatList.messageTextColor
++        subtitle.text = data.members.map { $0.name(item.presentation) }.joined(separator: ", ")
++        subtitle.frame = CGRect(x: x, y: 39, width: max(0, right - x - w - 6), height: 23)
++        self.view.accessibilityIdentifier = "ChatSubfolders.Row"
++        self.accessibilityLabel = [titleLabel.text, countLabel.text, subtitle.text].compactMap { $0 }.joined(separator: ", ")
++        self.accessibilityValue = unread > 0 ? String(unread) : nil
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/ChatSubfolderPanel.swift b/submodules/ChatListUI/Sources/ChatSubfolderPanel.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e6484a4df3b6ee2e74d798a49222d54c90bc47b
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/ChatSubfolderPanel.swift
+@@ -0,0 +1,353 @@
++import Foundation
++import UIKit
++import AccountContext
++import TelegramCore
++import TelegramPresentationData
++import AvatarNode
++import Display
++
++enum SubfolderText {
++    private static var ru: Bool { return Locale.preferredLanguages.first?.hasPrefix("ru") == true }
++    static var newFolder: String { return ru ? "Новая папка" : "New Folder" }
++    static var create: String { return ru ? "Создать папку" : "Create Folder" }
++    static var add: String { return ru ? "Добавить чаты" : "Add Chats" }
++    static var ungroup: String { return ru ? "Разгруппировать" : "Ungroup Chats" }
++    static var rename: String { return ru ? "Переименовать" : "Rename" }
++    static var close: String { return ru ? "Закрыть" : "Close" }
++    static var back: String { return ru ? "Назад" : "Back" }
++    static var remove: String { return ru ? "Вернуть чат в список" : "Return chat to list" }
++    static var missing: String { return ru ? "Чат вне загруженного списка" : "Chat outside the loaded list" }
++    static var empty: String { return ru ? "Нет доступных чатов в загруженном списке" : "No other chats in the loaded list" }
++    static func addTo(_ name: String) -> String { return (ru ? "Добавить в «" : "Add to “") + name + (ru ? "»" : "”") }
++    static func count(_ n: Int) -> String {
++        if !ru { return "\(n) chats" }
++        let suffix = (11...14).contains(n % 100) ? "чатов" : n % 10 == 1 ? "чат" : (2...4).contains(n % 10) ? "чата" : "чатов"
++        return "\(n) \(suffix)"
++    }
++}
++
++private final class SubfolderMemberCell: UITableViewCell {
++    let avatar = AvatarNode(font: avatarPlaceholderFont(size: 18))
++    let name = UILabel()
++    let details = UILabel()
++    let releaseButton = UIButton(type: .system)
++    var onRelease: (() -> Void)?
++
++    init() {
++        super.init(style: .default, reuseIdentifier: "member")
++        name.font = .systemFont(ofSize: 16, weight: .semibold)
++        details.font = .systemFont(ofSize: 13)
++        releaseButton.setImage(UIImage(systemName: "minus"), for: .normal)
++        releaseButton.tintColor = .systemRed
++        releaseButton.accessibilityLabel = SubfolderText.remove
++        releaseButton.addTarget(self, action: #selector(releaseMember), for: .touchUpInside)
++        contentView.addSubview(avatar.view)
++        contentView.addSubview(name)
++        contentView.addSubview(details)
++        contentView.addSubview(releaseButton)
++        selectedBackgroundView = UIView()
++    }
++
++    required init?(coder: NSCoder) { return nil }
++
++    @objc private func releaseMember() { onRelease?() }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        let width = contentView.bounds.width
++        avatar.frame = CGRect(x: 10, y: 10, width: 48, height: 48)
++        releaseButton.frame = CGRect(x: width - 44, y: 12, width: 44, height: 44)
++        let available = max(0, width - 68 - (releaseButton.isHidden ? 10 : 45))
++        name.frame = CGRect(x: 66, y: details.text?.isEmpty == false ? 13 : 23, width: available, height: 22)
++        details.frame = CGRect(x: 66, y: 36, width: available, height: 18)
++    }
++}
++
++final class ChatSubfolderPanel: UIView, UITableViewDelegate, UITableViewDataSource, UITextFieldDelegate {
++    private weak var coordinator: ChatFolderDragCoordinator?
++    private let context: AccountContext
++    private let presentation: ChatListPresentationData
++    private var folder: ChatSubfolder
++    private var picking = false
++    private var options: [ChatSubfolderMember] = []
++    private var loaded: [Int64: ChatSubfolderMember] = [:]
++    private let dim = UIButton(type: .custom)
++    private let card = UIView()
++    private let name = UITextField()
++    private let folderIcon = UIImageView(image: UIImage(systemName: "folder.fill"))
++    private let renameButton = UIButton(type: .system)
++    private let closeButton = UIButton(type: .system)
++    private let table = UITableView(frame: .zero, style: .plain)
++    private let addButton = UIButton(type: .system)
++    private let ungroupButton = UIButton(type: .system)
++    private var keyboard: CGRect = .zero
++    private var closing = false
++
++    init(coordinator: ChatFolderDragCoordinator, folder: ChatSubfolder, context: AccountContext, presentation: ChatListPresentationData) {
++        self.coordinator = coordinator
++        self.folder = folder
++        self.context = context
++        self.presentation = presentation
++        super.init(frame: .zero)
++        autoresizingMask = [.flexibleWidth, .flexibleHeight]
++        accessibilityViewIsModal = true
++        let theme = presentation.theme
++        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
++        blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
++        blur.frame = bounds
++        addSubview(blur)
++        dim.backgroundColor = UIColor.black.withAlphaComponent(0.12)
++        dim.addTarget(self, action: #selector(close), for: .touchUpInside)
++        addSubview(dim)
++        card.backgroundColor = theme.list.blocksBackgroundColor.withAlphaComponent(UIAccessibility.isReduceTransparencyEnabled ? 1 : 0.94)
++        card.layer.cornerRadius = 32
++        card.layer.cornerCurve = .continuous
++        card.layer.borderWidth = 1
++        card.layer.borderColor = UIColor.white.withAlphaComponent(theme.overallDarkAppearance ? 0.1 : 0.72).cgColor
++        folderIcon.contentMode = .scaleAspectFit
++        folderIcon.tintColor = theme.list.itemAccentColor
++        card.addSubview(folderIcon)
++        card.clipsToBounds = true
++        addSubview(card)
++
++        name.delegate = self
++        name.returnKeyType = .done
++        name.font = .systemFont(ofSize: 21, weight: .semibold)
++        name.textColor = theme.chatList.titleColor
++        name.accessibilityIdentifier = "ChatSubfolders.Title"
++        renameButton.setImage(UIImage(systemName: "pencil"), for: .normal)
++        renameButton.accessibilityLabel = SubfolderText.rename
++        renameButton.addTarget(self, action: #selector(beginRename), for: .touchUpInside)
++        for button in [renameButton, closeButton] {
++            button.backgroundColor = theme.chatList.itemBackgroundColor
++            button.tintColor = theme.chatList.titleColor
++            button.layer.cornerRadius = 19
++            card.addSubview(button)
++        }
++        name.clearButtonMode = .whileEditing
++        name.accessibilityLabel = SubfolderText.newFolder
++        name.text = folder.title
++        card.addSubview(name)
++        closeButton.setImage(UIImage(systemName: "xmark"), for: .normal)
++        closeButton.accessibilityLabel = SubfolderText.close
++        closeButton.addTarget(self, action: #selector(close), for: .touchUpInside)
++        table.backgroundColor = theme.chatList.itemBackgroundColor
++        table.separatorColor = theme.chatList.itemSeparatorColor
++        table.rowHeight = 68
++        table.layer.cornerRadius = 21
++        table.layer.cornerCurve = .continuous
++        table.accessibilityIdentifier = "ChatSubfolders.Members"
++        for button in [addButton, ungroupButton] {
++            button.backgroundColor = theme.chatList.itemBackgroundColor
++            button.layer.cornerRadius = 20
++            button.layer.cornerCurve = .continuous
++            button.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
++        }
++        table.separatorInset = UIEdgeInsets(top: 0, left: 66, bottom: 0, right: 0)
++        table.delegate = self
++        table.dataSource = self
++        table.allowsSelectionDuringEditing = true
++        table.keyboardDismissMode = .onDrag
++        card.addSubview(table)
++        addButton.accessibilityIdentifier = "ChatSubfolders.Add"
++        addButton.addTarget(self, action: #selector(togglePicker), for: .touchUpInside)
++        card.addSubview(addButton)
++        ungroupButton.contentHorizontalAlignment = .center
++        ungroupButton.setTitle(SubfolderText.ungroup, for: .normal)
++        ungroupButton.setTitleColor(.systemRed, for: .normal)
++        ungroupButton.addTarget(self, action: #selector(ungroup), for: .touchUpInside)
++        card.addSubview(ungroupButton)
++        tintColor = theme.list.itemAccentColor
++        NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
++        NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
++    }
++
++    required init?(coder: NSCoder) { return nil }
++    deinit { NotificationCenter.default.removeObserver(self) }
++
++    @objc private func beginRename() {
++        name.becomeFirstResponder()
++        name.selectAll(nil)
++    }
++
++    @objc private func keyboardChanged(_ note: Notification) {
++        keyboard = note.name == UIResponder.keyboardWillHideNotification ? .zero :
++            ((note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue ?? .zero)
++        setNeedsLayout()
++    }
++
++    override func layoutSubviews() {
++        super.layoutSubviews()
++        dim.frame = bounds
++        var safe = bounds.inset(by: safeAreaInsets).insetBy(dx: 12, dy: 8)
++        if keyboard != .zero, let window {
++            let top = convert(window.convert(keyboard, from: nil as UIWindow?), from: window).minY
++            safe.size.height = min(safe.height, max(54, top - safe.minY - 8))
++        }
++        let w = max(0, min(420, safe.width))
++        let count = picking ? max(1, options.count) : folder.members.count
++        let compact = safe.height < 202
++        let actions: CGFloat = compact ? 0 : (picking ? 70 : 132)
++        let h = max(0, min(safe.height, 64 + CGFloat(count) * 68 + actions))
++        card.bounds = CGRect(x: 0, y: 0, width: w, height: h)
++        card.center = CGPoint(x: safe.midX, y: safe.midY)
++        folderIcon.frame = CGRect(x: 20, y: 19, width: 22, height: 22)
++        name.frame = CGRect(x: 50, y: 8, width: max(0, w - (picking ? 107 : 150)), height: 44)
++        renameButton.frame = CGRect(x: w - 96, y: 11, width: 38, height: 38)
++        renameButton.isHidden = picking
++        closeButton.frame = CGRect(x: w - 52, y: 11, width: 38, height: 38)
++        let body = max(0, h - 64 - actions)
++        let width = max(0, w - 28)
++        table.frame = CGRect(x: 14, y: 60, width: width, height: body)
++        addButton.isHidden = compact
++        ungroupButton.isHidden = picking || compact
++        addButton.frame = CGRect(x: 14, y: 69 + body, width: width, height: 53)
++        ungroupButton.frame = CGRect(x: 14, y: 131 + body, width: width, height: 53)
++    }
++
++    func show(in host: UIView) {
++        frame = host.bounds
++        host.addSubview(self)
++        refresh()
++        layoutIfNeeded()
++        alpha = 0
++        if !UIAccessibility.isReduceMotionEnabled { card.transform = CGAffineTransform(scaleX: 0.83, y: 0.83) }
++        UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0, options: [], animations: {
++            self.alpha = 1
++            self.card.transform = .identity
++        }, completion: { _ in UIAccessibility.post(notification: .screenChanged, argument: self.name) })
++    }
++
++    @objc func close() {
++        guard !closing else { return }
++        closing = true
++        endEditing(true)
++        removeFromSuperview()
++        UIAccessibility.post(notification: .screenChanged, argument: nil)
++    }
++
++    override func accessibilityPerformEscape() -> Bool {
++        close()
++        return true
++    }
++
++    private func refresh() {
++        guard let coordinator, let latest = coordinator.folder(folder.id) else { close(); return }
++        folder = latest
++        loaded.removeAll()
++        for member in coordinator.members(folder) { loaded[member.id] = member }
++        if !picking {
++            for id in folder.members where loaded[id] == nil {
++                coordinator.resolve(id, folderId: folder.id) { [weak self] value in
++                    guard let self, !self.closing, !self.picking, self.folder.members.contains(id) else { return }
++                    self.loaded[id] = value
++                    if !self.table.isTracking && !self.table.isDragging { self.table.reloadData() }
++                }
++            }
++        }
++        options = picking ? coordinator.candidates : []
++        name.isEnabled = !picking
++        name.text = picking ? SubfolderText.add : folder.title
++        addButton.setImage(UIImage(systemName: picking ? "chevron.left" : "plus"), for: .normal)
++        addButton.contentHorizontalAlignment = .center
++        addButton.setTitle("  " + (picking ? SubfolderText.back : SubfolderText.add), for: .normal)
++        ungroupButton.isHidden = picking
++        table.setEditing(!picking, animated: false)
++        table.reloadData()
++        table.setContentOffset(.zero, animated: false)
++        setNeedsLayout()
++    }
++
++    @objc private func togglePicker() {
++        endEditing(true)
++        picking.toggle()
++        refresh()
++    }
++
++    @objc private func ungroup() {
++        endEditing(true)
++        if coordinator?.commit(.ungroup(folder.id)) == true { close() }
++    }
++
++    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
++        textField.resignFirstResponder()
++        return true
++    }
++
++    func textFieldDidEndEditing(_ textField: UITextField) {
++        guard !picking else { return }
++        if let value = textField.text, value != folder.title,
++           coordinator?.commit(.rename(folder.id, value)) == true,
++           let updated = coordinator?.folder(folder.id) {
++            folder = updated
++        }
++        textField.text = folder.title
++    }
++
++    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
++        return picking ? max(1, options.count) : folder.members.count
++    }
++
++    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
++        let cell = (tableView.dequeueReusableCell(withIdentifier: "member") as? SubfolderMemberCell) ?? SubfolderMemberCell()
++        let theme = presentation.theme
++        cell.backgroundColor = theme.chatList.itemBackgroundColor
++        cell.selectedBackgroundView?.backgroundColor = theme.list.itemAccentColor.withAlphaComponent(0.12)
++        cell.name.textColor = theme.chatList.titleColor
++        cell.details.textColor = theme.chatList.messageTextColor
++        cell.showsReorderControl = !picking
++        cell.releaseButton.isHidden = picking
++        let member: ChatSubfolderMember?
++        if picking {
++            member = options.indices.contains(indexPath.row) ? options[indexPath.row] : nil
++            cell.onRelease = nil
++        } else {
++            let id = folder.members[indexPath.row]
++            member = loaded[id]
++            cell.onRelease = { [weak self] in
++                guard let self else { return }
++                self.endEditing(true)
++                if self.coordinator?.commit(.remove(self.folder.id, peer: id)) == true { self.refresh() }
++            }
++        }
++        cell.avatar.isHidden = member == nil
++        if let member {
++            cell.name.text = member.name(presentation)
++            cell.details.text = member.preview(context: context, presentation: presentation)
++                ?? (member.unread > 0 ? presentation.strings.VoiceOver_Chat_UnreadMessages(Int32(clamping: member.unread)) : nil)
++            cell.avatar.setPeer(context: context, theme: theme, peer: member.peer, overrideImage: nil, emptyColor: theme.list.mediaPlaceholderColor, synchronousLoad: false)
++        } else {
++            cell.name.text = picking ? SubfolderText.empty : SubfolderText.missing
++            cell.details.text = nil
++        }
++        cell.setNeedsLayout()
++        return cell
++    }
++
++    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
++        tableView.deselectRow(at: indexPath, animated: true)
++        endEditing(true)
++        if picking {
++            guard options.indices.contains(indexPath.row) else { return }
++            if coordinator?.commit(.add(options[indexPath.row].id, to: folder.id)) == true { picking = false }
++            refresh()
++        } else {
++            coordinator?.enter(folder.members[indexPath.row], folderId: folder.id)
++        }
++    }
++
++    func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle { return .none }
++    func tableView(_ tableView: UITableView, shouldIndentWhileEditingRowAt indexPath: IndexPath) -> Bool { return false }
++    func tableView(_ tableView: UITableView, canMoveRowAt indexPath: IndexPath) -> Bool { return !picking }
++
++    func tableView(_ tableView: UITableView, moveRowAt sourceIndexPath: IndexPath, to destinationIndexPath: IndexPath) {
++        guard sourceIndexPath != destinationIndexPath, !picking else { return }
++        let peer = folder.members[sourceIndexPath.row]
++        if coordinator?.commit(.move(folder.id, peer: peer, to: destinationIndexPath.row)) == true,
++           let updated = coordinator?.folder(folder.id) {
++            folder = updated
++        } else {
++            DispatchQueue.main.async { [weak self] in self?.refresh() }
++        }
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/ChatSubfolderState.swift b/submodules/ChatListUI/Sources/ChatSubfolderState.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bcf75fc7dd35a85282d45939d183e473308a51f
+--- /dev/null
++++ b/submodules/ChatListUI/Sources/ChatSubfolderState.swift
+@@ -0,0 +1,107 @@
++import Foundation
++
++// Chat Subfolders. The model deliberately has no dependency on the UI or network.
++struct ChatSubfolder: Codable, Equatable {
++    let id: UUID
++    var title: String
++    var members: [Int64]
++}
++
++struct ChatSubfolderState: Codable, Equatable {
++    private(set) var folders: [ChatSubfolder] = []
++
++    func folder(containing peer: Int64) -> ChatSubfolder? {
++        return folders.first { $0.members.contains(peer) }
++    }
++
++    var valid: Bool {
++        var ids = Set<UUID>()
++        var peers = Set<Int64>()
++        for folder in folders {
++            guard ids.insert(folder.id).inserted, folder.members.count >= 2,
++                  !folder.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, folder.title.count <= 24 else { return false }
++            for peer in folder.members {
++                guard peers.insert(peer).inserted else { return false }
++            }
++        }
++        return true
++    }
++
++    // Input indices refer to Telegram's ascending chat list. A missing page is
++    // never a membership deletion. Keep all decisions independent of UI nodes.
++    func placements(_ indices: [Int64: Int]) -> [(folder: ChatSubfolder, anchor: Int, hidden: [Int])] {
++        return folders.compactMap { folder in
++            let positions = folder.members.compactMap { indices[$0] }
++            guard let anchor = positions.max() else { return nil }
++            return (folder, anchor, positions.filter { $0 != anchor })
++        }
++    }
++
++    enum DropTarget: Equatable {
++        case peer(Int64)
++        case folder(UUID)
++    }
++
++    // Revalidate against the latest list before committing a drop.
++    func drop(source: Int64, hovered: DropTarget?, released: DropTarget?, title: String) -> Operation? {
++        guard let released, hovered == released, folder(containing: source) == nil else { return nil }
++        switch released {
++        case let .peer(target):
++            guard source != target, folder(containing: target) == nil else { return nil }
++            return .create(source: source, target: target, title: title)
++        case let .folder(id):
++            guard folders.contains(where: { $0.id == id }) else { return nil }
++            return .add(source, to: id)
++        }
++    }
++
++    enum Operation: Equatable {
++        case create(source: Int64, target: Int64, title: String)
++        case add(Int64, to: UUID)
++        case rename(UUID, String)
++        case move(UUID, peer: Int64, to: Int)
++        case remove(UUID, peer: Int64)
++        case ungroup(UUID)
++    }
++
++    private func clean(_ title: String) -> String {
++        return String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
++    }
++
++    // Reject stale gestures instead of retargeting them after a concurrent edit.
++    @discardableResult mutating func apply(_ operation: Operation) -> Bool {
++        switch operation {
++        case let .create(source, target, title):
++            let name = clean(title)
++            guard source != target, !name.isEmpty, folder(containing: source) == nil,
++                  folder(containing: target) == nil else { return false }
++            folders.append(ChatSubfolder(id: UUID(), title: name, members: [target, source]))
++        case let .add(peer, id):
++            guard folder(containing: peer) == nil, let i = folders.firstIndex(where: { $0.id == id }) else { return false }
++            folders[i].members.append(peer)
++        case let .rename(id, title):
++            let name = clean(title)
++            guard !name.isEmpty, let i = folders.firstIndex(where: { $0.id == id }),
++                  name != folders[i].title else { return false }
++            folders[i].title = name
++        case let .move(id, peer, to):
++            guard let i = folders.firstIndex(where: { $0.id == id }),
++                  let from = folders[i].members.firstIndex(of: peer),
++                  folders[i].members.indices.contains(to), from != to else { return false }
++            folders[i].members.remove(at: from)
++            folders[i].members.insert(peer, at: to)
++        case let .remove(id, peer):
++            guard let i = folders.firstIndex(where: { $0.id == id }),
++                  let j = folders[i].members.firstIndex(of: peer) else { return false }
++            if folders[i].members.count == 2 {
++                folders.remove(at: i)
++            } else {
++                folders[i].members.remove(at: j)
++            }
++        case let .ungroup(id):
++            guard let i = folders.firstIndex(where: { $0.id == id }) else { return false }
++            folders.remove(at: i)
++        }
++        return true
++    }
++}
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListItem.swift b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+index fda06c0cf362cda89da209587540aed9b5c87523..0ff1f54a61ae9aa9066a2bf8d73d7fd32241ed1a 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListItem.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+@@ -2046,6 +2046,11 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                 return false
+             }
+             
++            // The avatar is the local drag handle. Keep the normal text preview and avatar taps.
++            if let drag = item.interaction.subfolderDrag,
++               drag.canLift(strongSelf, at: strongSelf.contextContainer.view.convert(location, to: strongSelf.view)) {
++                return false
++            }
+             strongSelf.contextContainer.additionalActivationProgressLayer = nil
+             if let inlineNavigationLocation = item.interaction.inlineNavigationLocation {
+                 if case let .peer(peerId) = inlineNavigationLocation.location {
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListNode.swift b/submodules/ChatListUI/Sources/Node/ChatListNode.swift
+index ab60a3b2be1443a836aa864ec0ac8539e939a530..5d2ef5eb8507140d7e8d6becfc06ca038236bd06 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListNode.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListNode.swift
+@@ -151,6 +151,7 @@ public final class ChatListNodeInteraction {
+     public var searchTextHighightState: String?
+     public var highlightedChatLocation: ChatListHighlightedLocation?
+     
++    weak var subfolderDrag: ChatFolderDragCoordinator?
+     var isSearchMode: Bool = false
+     
+     public var isInlineMode: Bool = false
+@@ -330,6 +331,17 @@ public struct ChatListNodeState: Equatable {
+     public var foundPeers: [(EnginePeer, EnginePeer?)]
+     public var selectedPeerMap: [EnginePeer.Id: EnginePeer]
+     public var selectedThreadIds: Set<Int64>
++    var subfolders = ChatSubfolderState()
++    var subfolderFilterId: Int32?
++
++    public func groupingChats(_ entries: [ChatListNodeEntry], filter: ChatListFilter?) -> [ChatListNodeEntry] {
++        guard !self.editing, !self.subfolders.folders.isEmpty, self.subfolderFilterId == filter?.id else { return entries }
++        return ChatSubfolderRow.project(entries, using: self.subfolders)
++    }
++
++    public func hasSameSubfolders(as other: ChatListNodeState) -> Bool {
++        return self.subfolderFilterId == other.subfolderFilterId && self.subfolders == other.subfolders
++    }
+     public var archiveStoryState: StoryState?
+     
+     public init(
+@@ -404,6 +416,7 @@ public struct ChatListNodeState: Equatable {
+         if lhs.selectedThreadIds != rhs.selectedThreadIds {
+             return false
+         }
++        if !lhs.hasSameSubfolders(as: rhs) { return false }
+         if lhs.archiveStoryState != rhs.archiveStoryState {
+             return false
+         }
+@@ -563,6 +576,10 @@ private func mappedInsertEntries(context: AccountContext, nodeInteraction: ChatL
+         case let .TopPeer(_, topPeer):
+             return ListViewInsertItem(index: entry.index, previousIndex: entry.previousIndex, item: chatListTopPeerItem(context: context, nodeInteraction: nodeInteraction, mode: mode, topPeer: topPeer, presentationData: presentationData), directionHint: entry.directionHint)
+         case let .PeerEntry(peerEntry):
++            if let row = peerEntry.subfolder {
++                let item = ChatSubfolderItem(context: context, presentation: peerEntry.presentationData, row: row, interaction: nodeInteraction)
++                return ListViewInsertItem(index: entry.index, previousIndex: entry.previousIndex, item: item, directionHint: entry.directionHint)
++            }
+             let index = peerEntry.index
+             let presentationData = peerEntry.presentationData
+             let combinedReadState = peerEntry.readState
+@@ -944,6 +961,10 @@ private func mappedUpdateEntries(context: AccountContext, nodeInteraction: ChatL
+     return entries.map { entry -> ListViewUpdateItem in
+         switch entry.entry {
+             case let .PeerEntry(peerEntry):
++                if let row = peerEntry.subfolder {
++                    let item = ChatSubfolderItem(context: context, presentation: peerEntry.presentationData, row: row, interaction: nodeInteraction)
++                    return ListViewUpdateItem(index: entry.index, previousIndex: entry.previousIndex, item: item, directionHint: entry.directionHint)
++                }
+                 let index = peerEntry.index
+                 let presentationData = peerEntry.presentationData
+                 let combinedReadState = peerEntry.readState
+@@ -1427,7 +1448,7 @@ public func chatListNodeEmptyState(entries: [ChatListNodeEntry], isLoading viewI
+     }
+ }
+ 
+-public final class ChatListNode: ListViewImpl {
++public final class ChatListNode: ListViewImpl, ChatSubfolderList {
+     public enum OpenStoriesSubject {
+         case peer(EnginePeer.Id)
+         case archive
+@@ -1487,6 +1508,35 @@ public final class ChatListNode: ListViewImpl {
+     private var theme: PresentationTheme
+     
+     private let viewProcessingQueue = Queue()
++    private(set) var subfolderDrag: ChatSubfolderBinding?
++    public var subfolderEntries: [ChatListNodeEntry] {
++        guard let view = self.chatListView, view.filter == self.chatListFilter else { return [] }
++        return Array(view.filteredEntries.reversed())
++    }
++
++    public func openSubfolderPeer(_ peer: EnginePeer) {
++        self.peerSelected?(peer, nil, true, false, nil)
++    }
++
++    func enableSubfolders(context: AccountContext, controller: ChatListControllerImpl) {
++        guard let interaction = self.interaction else { return }
++        self.subfolderDrag = ChatSubfolderBinding(context: context, list: self, surface: self.view, interaction: interaction, container: { [weak self, weak controller] in
++            guard let self, let controller, controller.canGroupChats(in: self),
++                  let view = self.chatListView, view.filter == self.chatListFilter else { return nil }
++            return controller.view
++        }, nodeAt: { [weak self] point in
++            guard let self else { return nil }
++            var found: ListViewItemNode?
++            self.enumerateItemNodes { candidate in
++                guard let node = candidate as? ListViewItemNode, node.isNodeLoaded,
++                      node.view.bounds.contains(self.view.convert(point, to: node.view)) else { return true }
++                found = node
++                return false
++            }
++            return found
++        })
++    }
++
+     private var chatListView: ChatListNodeView?
+     public var entriesCount: Int {
+         if let chatListView = self.chatListView {
+@@ -1499,7 +1549,7 @@ public final class ChatListNode: ListViewImpl {
+         if let chatListView = self.chatListView {
+             return chatListView.filteredEntries.compactMap { item -> EnginePeer.Id? in
+                 switch item.stableId {
+-                case .Header, .Hole, .SideListAllThreads:
++                case .Header, .Hole, .SideListAllThreads, .Subfolder:
+                     return nil
+                 case let .PeerId(value):
+                     return EnginePeer.Id(value)
+@@ -1529,6 +1579,9 @@ public final class ChatListNode: ListViewImpl {
+         didSet {
+             self.chatListFilterValue.set(.single(self.chatListFilter))
+             
++            if self.chatListFilter?.id != oldValue?.id {
++                self.subfolderDrag?.reloadScope()
++            }
+             if self.chatListFilter != oldValue {
+                 self.setChatListLocation(.initial(count: 50, filter: self.chatListFilter))
+             }
+@@ -2802,6 +2855,7 @@ public final class ChatListNode: ListViewImpl {
+                 entries = [.HeaderEntry]
+             }
+             
++            entries = state.groupingChats(entries, filter: filter)
+             let processedView = ChatListNodeView(originalList: update.list, filteredEntries: entries, isLoading: isLoading, filter: filter)
+             let previousView = previousView.swap(processedView)
+             let previousState = previousState.swap(state)
+@@ -2853,7 +2907,7 @@ public final class ChatListNode: ListViewImpl {
+             let removingItemId = currentRemovingItemId.with { $0 }
+             
+             var disableAnimations = true
+-            if previousState.editing != state.editing {
++            if previousState.editing != state.editing || previousState.subfolders != state.subfolders {
+                 disableAnimations = false
+             } else {
+                 var previousPinnedChats: [EnginePeer.Id] = []
+@@ -3002,9 +3056,13 @@ public final class ChatListNode: ListViewImpl {
+                 let originalList = chatListView.originalList
+                 if let range = range.loadedRange {
+                     var location: ChatListNodeLocation?
++                    let grouped = !strongSelf.currentState.editing && !strongSelf.currentState.subfolders.folders.isEmpty
++                    let pagingCount = grouped ? min(originalList.items.count, chatListView.filteredEntries.count) : originalList.items.count
+                     if range.firstIndex < 5, let lastItem = originalList.items.last, originalList.hasLater {
+                         location = .navigation(index: lastItem.index, filter: strongSelf.chatListFilter)
+-                    } else if range.firstIndex >= 5, range.lastIndex >= originalList.items.count - 5, originalList.hasEarlier, let firstItem = originalList.items.first {
++                    } else if range.firstIndex >= 5 || (grouped && !originalList.hasLater),
++                              range.lastIndex >= pagingCount - 5,
++                              originalList.hasEarlier, let firstItem = originalList.items.first {
+                         location = .navigation(index: firstItem.index, filter: strongSelf.chatListFilter)
+                     }
+                     
+@@ -3028,6 +3086,7 @@ public final class ChatListNode: ListViewImpl {
+                         }
+                         switch chatListView.filteredEntries[entryCount - i - 1] {
+                             case let .PeerEntry(peerEntry):
++                                if peerEntry.subfolder != nil { continue }
+                                 let threadInfo = peerEntry.threadInfo
+                                 
+                                 if let threadInfo, threadInfo.isHidden {
+@@ -3510,6 +3569,7 @@ public final class ChatListNode: ListViewImpl {
+     }
+ 
+     override public func didExitHierarchy() {
++        self.subfolderDrag?.cancel()
+         super.didExitHierarchy()
+         self.context.account.viewTracker.updateMessageCounterContextShown(context: self.messageCounterContext, isShown: false)
+     }
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift b/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift
+index 4be7bbd872f7179e051678699d2336120365a929..f450fc8909eb71cd5627320cf86c57a8bcd1fb81 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListNodeEntries.swift
+@@ -8,6 +8,7 @@ import AccountContext
+ public enum ChatListNodeEntryId: Hashable {
+     case Header
+     case SideListAllThreads
++    case Subfolder(UUID)
+     case Hole(Int64)
+     case PeerId(Int64)
+     case ThreadId(Int64)
+@@ -185,6 +186,9 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
+             self.displayAsTopicList = displayAsTopicList
+         }
+         
++        var subfolder: ChatSubfolderRow?
++        public var isSubfolder: Bool { return self.subfolder != nil }
++
+         /// The chat side list's "All Messages" row (`ChatListItemContent.PeerData.isSideListAllThreadsItem`).
+         public internal(set) var isSideListAllThreadsItem: Bool = false
+         
+@@ -199,6 +203,7 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
+             if lhs.index != rhs.index {
+                 return false
+             }
++            if lhs.subfolder != rhs.subfolder { return false }
+             if lhs.isSideListAllThreadsItem != rhs.isSideListAllThreadsItem {
+                 return false
+             }
+@@ -477,6 +482,7 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
+         case .HeaderEntry:
+             return .Header
+         case let .PeerEntry(peerEntry):
++            if let row = peerEntry.subfolder { return .Subfolder(row.folder.id) }
+             if peerEntry.isSideListAllThreadsItem {
+                 return .SideListAllThreads
+             }
+@@ -506,6 +512,16 @@ public enum ChatListNodeEntry: Comparable, Identifiable {
+     }
+     
+     public static func <(lhs: ChatListNodeEntry, rhs: ChatListNodeEntry) -> Bool {
++        // Replacing a chat with a folder can leave the exact same message index.
++        // Preserve a strict ordering across these two distinct row identities.
++        if case let .PeerEntry(a) = lhs, case let .PeerEntry(b) = rhs, a.index == b.index {
++            switch (a.subfolder, b.subfolder) {
++            case (nil, .some): return true
++            case (.some, nil): return false
++            case let (.some(x), .some(y)): return x.folder.id.uuidString < y.folder.id.uuidString
++            case (nil, nil): break
++            }
++        }
+         return lhs.sortIndex < rhs.sortIndex
+     }
+     
+diff --git a/submodules/ChatListUI/Tests/ChatSubfolderTests.swift b/submodules/ChatListUI/Tests/ChatSubfolderTests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cce7f42cdc0c68cf0382b6fa5dbcee2fd29080e
+--- /dev/null
++++ b/submodules/ChatListUI/Tests/ChatSubfolderTests.swift
+@@ -0,0 +1,89 @@
++import Foundation
++#if SUBFOLDER_MODEL_CHECK
++@main
++struct ModelCheck {
++    static func main() throws {
++        try verifySubfolderOperations()
++        print("Chat Subfolders model checks passed")
++    }
++}
++#else
++import XCTest
++@testable import ChatListUI
++
++final class ChatSubfolderTests: XCTestCase {
++    func testOperationsAndProjection() throws {
++        try verifySubfolderOperations()
++    }
++}
++#endif
++
++private enum SubfolderFailure: Error {
++    case unexpectedState(line: UInt)
++}
++
++private func checkSubfolder(_ value: Bool, line: UInt = #line) throws {
++    if !value { throw SubfolderFailure.unexpectedState(line: line) }
++}
++
++private func verifySubfolderOperations() throws {
++    let cat: Int64 = 11, frog: Int64 = 22, dog: Int64 = 33
++    var a = ChatSubfolderState()
++    var b = ChatSubfolderState()
++    try checkSubfolder(!a.apply(.create(source: cat, target: cat, title: "Self")))
++    try checkSubfolder(a.drop(source: cat, hovered: .peer(frog), released: .peer(dog), title: "Friends") == nil)
++    try checkSubfolder(a.drop(source: cat, hovered: nil, released: nil, title: "Friends") == nil)
++    try checkSubfolder(a.drop(source: cat, hovered: .peer(cat), released: .peer(cat), title: "Friends") == nil)
++    guard let create = a.drop(source: cat, hovered: .peer(frog), released: .peer(frog), title: "Friends") else {
++        throw SubfolderFailure.unexpectedState(line: #line)
++    }
++    try checkSubfolder(a.apply(create))
++    let id = a.folders[0].id
++    try checkSubfolder(a.folders[0].members == [frog, cat])
++    try checkSubfolder(!a.apply(.add(cat, to: id)))
++    try checkSubfolder(!a.apply(.create(source: dog, target: frog, title: "Duplicate")))
++    try checkSubfolder(a.drop(source: dog, hovered: .peer(frog), released: .peer(frog), title: "Friends") == nil)
++    try checkSubfolder(a.drop(source: cat, hovered: .folder(id), released: .folder(id), title: "") == nil)
++    guard let add = a.drop(source: dog, hovered: .folder(id), released: .folder(id), title: "") else {
++        throw SubfolderFailure.unexpectedState(line: #line)
++    }
++    try checkSubfolder(a.apply(add))
++    try checkSubfolder(a.apply(.move(id, peer: dog, to: 0)))
++    try checkSubfolder(a.folders[0].members == [dog, frog, cat])
++    try checkSubfolder(!a.apply(.move(id, peer: dog, to: 3)))
++    try checkSubfolder(!a.apply(.move(id, peer: dog, to: -1)))
++    try checkSubfolder(!a.apply(.rename(id, "   ")))
++    try checkSubfolder(a.apply(.rename(id, String(repeating: "🎈", count: 35))))
++    try checkSubfolder(a.folders[0].title.count == 24)
++    try checkSubfolder(a.apply(.rename(id, "  Друзья  ")))
++    try checkSubfolder(a.folders[0].title == "Друзья")
++    let saved = try JSONEncoder().encode(a)
++    let restored = try JSONDecoder().decode(ChatSubfolderState.self, from: saved)
++    try checkSubfolder(restored.valid && restored == a && b.folders.isEmpty)
++    let full = a.placements([cat: 7, frog: 2, dog: 5, 66: 3])
++    try checkSubfolder(full.count == 1 && full[0].anchor == 7 && full[0].hidden == [5, 2])
++    let partial = a.placements([dog: 1])
++    try checkSubfolder(partial.count == 1 && partial[0].hidden.isEmpty)
++    try checkSubfolder(a.placements([:]).isEmpty && a == restored)
++    try checkSubfolder(b.apply(.create(source: dog, target: cat, title: "Work")))
++    try checkSubfolder(a.apply(.remove(id, peer: cat)))
++    try checkSubfolder(a.folders[0].members == [dog, frog])
++    try checkSubfolder(a.apply(.remove(id, peer: dog)))
++    try checkSubfolder(a.folders.isEmpty && !a.apply(.add(cat, to: id)))
++    let other = b.folders[0].id
++    try checkSubfolder(b.apply(.ungroup(other)))
++    try checkSubfolder(b.folders.isEmpty)
++    try checkSubfolder(a.drop(source: dog, hovered: .folder(id), released: .folder(id), title: "") == nil)
++    try checkSubfolder(a.apply(.create(source: 1, target: 2, title: "A")))
++    try checkSubfolder(a.apply(.create(source: 3, target: 4, title: "B")))
++    let placements = a.placements([1: 0, 2: 3, 3: 2, 4: 1])
++    try checkSubfolder(placements.map { $0.anchor } == [3, 2])
++    try checkSubfolder(placements.flatMap { $0.hidden } == [0, 1])
++    let before = a
++    try checkSubfolder(!a.apply(.move(a.folders[0].id, peer: 4, to: 1)))
++    try checkSubfolder(!a.apply(.remove(a.folders[1].id, peer: 1)))
++    try checkSubfolder(a == before && a.valid)
++    let invalid = Data(#"{"folders":[{"id":"B3BD6F07-2A7D-41BF-87BC-91CF82BBD29E","title":"A","members":[1,1]}]}"#.utf8)
++    let duplicate = try JSONDecoder().decode(ChatSubfolderState.self, from: invalid)
++    try checkSubfolder(!duplicate.valid)
++}
+diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageData.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageData.swift
+index f35a4c3ed120813b039460888685bd275b6929cd..654c77a42adc94197d77bccd2319079ecac0fc29 100644
+--- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageData.swift
++++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageData.swift
+@@ -17,6 +17,10 @@ import TelegramNotices
+ /// One page's rows, in display order (top first).
+ struct ChatListV2PageUpdate {
+     let items: [CoreListItem]
++    let filter: ChatListFilter?
++    let unreadOnly: Bool
++    let originalChatIds: Set<EnginePeer.Id>
++    let groupingChanged: Bool
+     /// Each row's entry, in display order.
+     let entries: [ChatListNodeEntry]
+     /// The root's history preload: the top 30 chats when the window is at the top (`ChatListNode.fillPreloadItems`).
+@@ -71,6 +75,7 @@ private func chatListV2TopRows(_ displayEntries: [ChatListNodeEntry]) -> [ChatLi
+ private final class ChatListV2AnimationHistory {
+     var facts: ChatListV2AnimationFacts<ChatListNodeState.ItemId>?
+     var list: EngineChatList?
++    var lastState: ChatListNodeState?
+     var filter: ChatListFilter?
+ }
+ 
+@@ -157,7 +162,25 @@ private func chatListV2AnimationFacts(entries: [ChatListNodeEntry], isLoading: B
+ /// entries `ChatListNode` builds from it with the page's state (reused from ChatListUI), and one hosted `ChatListItem`
+ /// per entry, built by ChatListUI's own mapper (`chatListNodeItems`), so the rows are the old screen's. Delivered on the
+ /// main queue in order.
+-final class ChatListV2PageData {
++final class ChatListV2PageData: ChatSubfolderList {
++    var currentState: ChatListNodeState { return self.interactionHost.currentState }
++    var chatListFilter: ChatListFilter? { return self.filter }
++    var hasCurrentSubfolderWindow: Bool {
++        guard let current = self.current else { return false }
++        return current.filter == self.filter && current.unreadOnly == self.isUnreadOnly
++    }
++    var subfolderEntries: [ChatListNodeEntry] {
++        return self.hasCurrentSubfolderWindow ? (self.current?.entries ?? []) : []
++    }
++
++    func updateState(_ f: (ChatListNodeState) -> ChatListNodeState) {
++        self.interactionHost.updateState(f)
++    }
++
++    func openSubfolderPeer(_ peer: EnginePeer) {
++        self.interactionHost.peerSelected?(peer, nil, true, false, nil)
++    }
++
+     private let context: AccountContext
+     private let location: ChatListControllerLocation
+     /// The page's folder (nil: All Chats); its definition can change (`updateFilter`).
+@@ -373,6 +396,13 @@ final class ChatListV2PageData {
+                 entries.append(allThreadsEntry)
+                 entries.sort()
+             }
++            // Keep preload and added-chat notifications independent of local grouping.
++            let originalEntries = entries
++            let originalChatIds = Set(originalEntries.compactMap { entry -> EnginePeer.Id? in
++                if case let .PeerEntry(peer) = entry { return peer.peer.peerId }
++                return nil
++            })
++            entries = state.groupingChats(entries, filter: viewFilter)
+             // The entries run bottom to top (ListView's index order); the list's array is top to bottom.
+             let displayEntries = Array(entries.reversed())
+             // The folders (their tags) and Premium changing lays every row out again (CLN's `forceAllUpdated`).
+@@ -400,7 +430,7 @@ final class ChatListV2PageData {
+             }
+             var preloadItems: [ChatHistoryPreloadItem] = []
+             if isMainTab && !update.list.hasLater {
+-                for entry in displayEntries {
++                for entry in originalEntries.reversed() {
+                     if case let .PeerEntry(peerEntry) = entry, peerEntry.promoInfo == nil, case let .chatList(index) = peerEntry.index {
+                         var hasUnread = false
+                         if let combinedReadState = peerEntry.readState {
+@@ -419,7 +449,9 @@ final class ChatListV2PageData {
+             // interactive; a new view, `.UpdateVisible` and `.FillHole` are not.
+             let facts = chatListV2AnimationFacts(entries: entries, isLoading: isLoading, state: state, location: location, hidesArchiveByDefault: hideArchivedFolderByDefault)
+             let isInteractive = animationHistory.list === update.list || update.type == .Generic
+-            let isAnimated = chatListV2AnimatesUpdate(previous: animationHistory.facts, current: facts, removing: removingItemId.with { $0 }, isInteractive: isInteractive, folderChange: animationHistory.facts == nil ? .same : chatListV2FolderChange(from: animationHistory.filter, to: viewFilter))
++            let groupingChanged = animationHistory.lastState.map { !state.hasSameSubfolders(as: $0) } ?? false
++            animationHistory.lastState = state
++            let isAnimated = groupingChanged ? isInteractive : chatListV2AnimatesUpdate(previous: animationHistory.facts, current: facts, removing: removingItemId.with { $0 }, isInteractive: isInteractive, folderChange: animationHistory.facts == nil ? .same : chatListV2FolderChange(from: animationHistory.filter, to: viewFilter))
+             animationHistory.facts = facts
+             animationHistory.list = update.list
+             animationHistory.filter = viewFilter
+@@ -430,7 +462,7 @@ final class ChatListV2PageData {
+                 topFillColor = state.presentationData.theme.chatList.pinnedItemBackgroundColor
+             }
+ 
+-            return (ChatListV2PageUpdate(items: items, entries: displayEntries, preloadItems: preloadItems, chatIndices: chatIndices, hasLater: update.list.hasLater, hasEarlier: update.list.hasEarlier, emptyState: emptyState, isAnimated: isAnimated, topFillColor: topFillColor), request)
++            return (ChatListV2PageUpdate(items: items, filter: viewFilter, unreadOnly: request.unreadOnly, originalChatIds: originalChatIds, groupingChanged: groupingChanged, entries: displayEntries, preloadItems: preloadItems, chatIndices: chatIndices, hasLater: update.list.hasLater, hasEarlier: update.list.hasEarlier, emptyState: emptyState, isAnimated: isAnimated, topFillColor: topFillColor), request)
+         }
+         |> deliverOnMainQueue).startStrict(next: { [weak self] updateAndRequest in
+             guard let self, let (update, request) = updateAndRequest else {
+@@ -441,18 +473,7 @@ final class ChatListV2PageData {
+             self.current = update
+             if let previous, let onAddedChats = self.onAddedChats {
+                 // `ChatListNode.addedVisibleChatsWithPeerIds`: chats that came into the list (not the first rows).
+-                let previousIds = Set(previous.entries.compactMap { entry -> EnginePeer.Id? in
+-                    if case let .PeerEntry(peerEntry) = entry {
+-                        return peerEntry.peer.peerId
+-                    }
+-                    return nil
+-                })
+-                var added = Set<EnginePeer.Id>()
+-                for entry in update.entries {
+-                    if case let .PeerEntry(peerEntry) = entry, !previousIds.contains(peerEntry.peer.peerId) {
+-                        added.insert(peerEntry.peer.peerId)
+-                    }
+-                }
++                let added = update.originalChatIds.subtracting(previous.originalChatIds)
+                 if !added.isEmpty {
+                     onAddedChats(added)
+                 }
+diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageView.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageView.swift
+index 497effc920bbbc12ed61408f6d41a924503384fc..fd80c4619ec2ac07c73ed2f272fa35548ee058c1 100644
+--- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageView.swift
++++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2PageView.swift
+@@ -56,6 +56,28 @@ final class ChatListV2PageView: UIView {
+     }
+     /// Dragging pinned rows in edit mode.
+     private var rowReorder: ChatListV2RowReorder?
++    private var subfolders: ChatSubfolderBinding?
++
++    func enableSubfolders(container: @escaping () -> UIView?) {
++        let host = self.data.interactionHost
++        guard self.subfolders == nil, let interaction = host.interaction else { return }
++        self.subfolders = ChatSubfolderBinding(context: host.context, list: self.data, surface: self.listView, interaction: interaction, container: { [weak self] in
++            guard let self, self.data.hasCurrentSubfolderWindow, self.rowReorder?.isReordering != true else { return nil }
++            return container()
++        }, nodeAt: { [weak self] point in
++            guard let list = self?.listView.coreList else { return nil }
++            // Use presented frames, just like ChatListV2RowReorder during animation.
++            for view in list.loadedItemViews {
++                if let row = view as? ListViewItemCoreListView, list.presentedFrame(of: row).contains(point) {
++                    return row.itemNode
++                }
++            }
++            return nil
++        }, began: { [weak self] in
++            self?.selectionRecognizer.cancel()
++        })
++    }
++
+     /// The two-finger selection drag.
+     private var selectionPan: ChatListV2SelectionPan?
+     /// `ListViewImpl`'s vertical scroll indicator: shown while the list moves, gone 0.1 s after it stops (0.3 s fade).
+@@ -93,6 +115,7 @@ final class ChatListV2PageView: UIView {
+             }
+             // `ChatListItem.selected(listView:)`: the recognizer told the node `selected()` (a row in edit mode, whose
+             // node cannot be selected, heard `tapped()` there instead and reports nothing).
++            if self.subfolders?.activate(item.listItem) == true { return }
+             (item.listItem as? ChatListItem)?.activate()
+         }
+ 
+@@ -128,6 +151,7 @@ final class ChatListV2PageView: UIView {
+ 
+     /// The page shown or hidden: its visible rows' counters are confirmed only while shown (`ChatListNode`).
+     func setIsShown(_ isShown: Bool) {
++        if !isShown { self.subfolders?.cancel() }
+         self.data.interactionHost.context.account.viewTracker.updateMessageCounterContextShown(context: self.messageCounterContext, isShown: isShown)
+     }
+ 
+@@ -174,6 +198,7 @@ final class ChatListV2PageView: UIView {
+         for row in visible {
+             switch row.entry {
+             case let .PeerEntry(peerEntry):
++                if peerEntry.isSubfolder { continue }
+                 if let peer = peerEntry.peer.chatMainPeer, !peerEntry.isContact, case let .user(user) = peer {
+                     refreshStoryPeerIds.append(user.id)
+                 }
+@@ -327,7 +352,7 @@ final class ChatListV2PageView: UIView {
+         } else {
+             // A change the user made moves the rows into place as ListView's insertion animation did (0.4 s spring,
+             // LV:7); data traffic applies at once (`chatListV2AnimatesUpdate`).
+-            self.listView.update(size: layout.size, insets: listInsets, items: update.items, transition: update.isAnimated ? ChatListV2PageView.userChangeTransition : .immediate)
++            self.listView.update(size: layout.size, insets: listInsets, items: update.items, transition: update.isAnimated && !(update.groupingChanged && UIAccessibility.isReduceMotionEnabled) ? ChatListV2PageView.userChangeTransition : .immediate)
+         }
+         // A keyboard step's chat outside the window: scrolled to once a window holds it, dropped when the requested window
+         // came without it (an update of the old window in between keeps it).
+@@ -599,7 +624,7 @@ final class ChatListV2PageView: UIView {
+         switch option {
+         case .previous(unread: false), .next(unread: false):
+             let chats: [EnginePeer.Id?] = current.entries.map { entry in
+-                if case let .PeerEntry(peerEntry) = entry {
++                if case let .PeerEntry(peerEntry) = entry, !peerEntry.isSubfolder {
+                     return peerEntry.peer.peerId
+                 }
+                 return nil
+diff --git a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenComponent.swift b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenComponent.swift
+index 5b99060e8a9599557090ea1053d771e27e7f60dc..82737219e19748c513f91c992bec638b91794ffd 100644
+--- a/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenComponent.swift
++++ b/submodules/TelegramUI/Components/ChatList/ChatListV2Screen/Sources/ChatListV2ScreenComponent.swift
+@@ -617,6 +617,16 @@ final class ChatListV2ScreenComponent: Component {
+                 }
+             }
+             if let screen = self.environment?.controller() as? ChatListV2Screen {
++                if case .chatList(groupId: .root) = screen.location, !screen.isSideList, !screen.previewing {
++                    page.enableSubfolders { [weak self, weak screen, weak page] in
++                        guard let self, let screen, let page, self.isShown, self.page === page,
++                              !self.isPagerDragging, self.pagerFraction.isZero, self.pendingSwitchId == nil,
++                              self.inlinePage == nil, self.departingInlinePage == nil,
++                              !self.pagesAccessibilityHidden, !screen.isSearchActive, !screen.isReorderingFolders,
++                              screen.v2SearchDisplayController == nil, screen.disappearingSearchController == nil else { return nil }
++                        return screen.view
++                    }
++                }
+                 page.onEmptyAction = { [weak screen] filter in
+                     screen?.emptyListAction(filter: filter)
+                 }

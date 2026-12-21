@@ -1,51 +1,57 @@
-# Telegram Chat Subfolders для iOS
+# Telegram Chat Subfolders
 
-Патч добавляет в Telegram локальные подпапки внутри вкладки чатов. Код подключён к ChatListV2Screen и ChatListControllerImpl. Для публикации достаточно changes.patch, BASE_COMMIT, README.md и IMPLEMENTATION.md. Остальные файлы помогают обновить первую версию на Mac.
+A UX concept for Telegram iOS that introduces nested chat folders through intuitive drag-and-drop interactions.
 
-## Проверка и установка
+## Concept
 
-Сохрани изменения в Xcode и останови текущую сборку. Распакуй архив в «Загрузки». В Терминале выполни
+Organize conversations directly within the chat list by dragging one chat onto another, inspired by the familiar folder interaction on iOS.
 
-```bash
-bash "$HOME/Downloads/Chat-Subfolders-V2/verify.sh" --apply
-```
+## Features
 
-Скрипт ищет репозиторий в `/Volumes/AdobeSSD/Development/Telegram-iOS`. Для другого пути задай TELEGRAM_REPO. Скрипт сам определяет состояние 14 файлов. На исходном коммите он применит changes.patch, поверх первой версии — только upgrade.patch. При повторном запуске проверит установленную версию. При несовпадении файлов остановится. Вручную накладывать оба патча нельзя.
+- Drag and drop chats to create subfolders.
+- Add conversations to existing subfolders.
+- Rename and reorganize subfolders.
+- Reorder conversations within a subfolder.
+- Ungroup conversations without deleting chats.
+- Maintain independent grouping within chat tabs.
+- Preserve folder organization locally.
 
-Перед записью запускаются разбор Swift и тесты логики в отдельном временном каталоге. Они не требуют сборки Telegram. Для той же проверки без записи используй `--check`. Сообщение `Chat Subfolders model checks passed` подтверждает проверку модели. Проверка жеста требует запуска iOS-клиента.
+## Implementation
 
-На чистом репозитории можно установить только changes.patch. Из каталога с патчем выполни
+The proposed implementation is written in Swift and targets Telegram's native iOS chat list architecture, including ChatListV2Screen and ChatListControllerImpl.
 
-```bash
-repo=/Volumes/AdobeSSD/Development/Telegram-iOS
-test "$(git -C "$repo" rev-parse HEAD)" = "$(cat BASE_COMMIT)" &&
-git -C "$repo" apply --check "$PWD/changes.patch" &&
-git -C "$repo" apply "$PWD/changes.patch"
-```
+## Repository Structure
 
-## Проверка в Telegram
+- `changes.patch` — Integration patch.
+- `BASE_COMMIT` — Target Telegram iOS revision.
+- `IMPLEMENTATION.md` — Technical documentation.
+- `verify.sh` — Verification and installation utility.
+- `files.txt` — Modified source files.
 
-```bash
-open /Volumes/AdobeSSD/Development/Telegram-iOS/Telegram/Telegram.xcodeproj
-```
+## Integration
 
-В уже сгенерированном проекте выбери схему Telegram и симулятор iPhone 18 Pro, нажми ⌘R. Первая сборка может быть долгой. Если нет сгенерированного проекта, сначала подготовь его по README репозитория для симулятора. Исправления для сборки, подписи и настройки API в поставку не входят.
-
-В тестовом аккаунте выбери одну вкладку с тремя обычными чатами. Можно использовать любые имена.
-
-1. Зажми **аватар** первого чата и перетащи его на второй. Отпусти после подсветки. Должна появиться папка с двумя чатами.
-2. Перетащи третий чат на папку. Открой папку и нажми карандаш. Введи Friends и подтверди.
-3. Потяни третий чат за маркер наверх. Открой чат, вернись в список и перезапусти клиент. Проверь имя и порядок.
-4. Переключи вкладку. Группировка должна остаться только в исходной вкладке.
-5. Верни чат в список кнопкой минус, затем добавь его через «Добавить чаты». Нажми «Разгруппировать». Все чаты должны остаться в Telegram.
-6. Проверь отмену над пустым местом, долгое нажатие на текст, свайп, поиск, режим редактирования и прокрутку.
-
-## Откат
-
-Для возврата к первой версии после обновления используй
+From the directory containing the integration patch:
 
 ```bash
-bash "$HOME/Downloads/Chat-Subfolders-V2/verify.sh" --restore-v1
+git clone --recursive https://github.com/TelegramMessenger/Telegram-iOS.git
+git -C Telegram-iOS checkout "$(cat BASE_COMMIT)"
+git -C Telegram-iOS submodule update --init --recursive
+git -C Telegram-iOS apply --check "$PWD/changes.patch"
+git -C Telegram-iOS apply "$PWD/changes.patch"
 ```
 
-Чтобы вернуть 14 файлов в исходное состояние базового коммита, используй `--undo` вместо `--restore-v1`. Это уберёт и первую версию функции. Настройки папок в симуляторе сохранятся. При необходимости разгруппируй папки до отката.
+Follow the official Telegram iOS build instructions to compile and run the modified client.
+
+## Development Status
+
+- Swift syntax validation: passed.
+- Subfolder model tests: passed.
+- Patch application: verified.
+- Full client compilation: pending.
+- Runtime interaction testing: pending.
+
+Subfolder organization is currently designed for local persistence. Cross-device synchronization is outside the current implementation scope.
+
+## Disclaimer
+
+An independent Telegram UX concept. Not affiliated with or endorsed by Telegram.

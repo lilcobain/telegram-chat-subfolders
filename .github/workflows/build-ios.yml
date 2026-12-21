@@ -1,7 +1,13 @@
+
 name: Telegram iOS Build
 
 on:
   workflow_dispatch:
+    inputs:
+      apply_patch:
+        description: "Build with Chat Subfolders"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -9,7 +15,7 @@ permissions:
 jobs:
   build-telegram:
     runs-on: macos-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
 
     steps:
       - name: Checkout concept repository
@@ -36,22 +42,38 @@ jobs:
           git submodule sync --recursive
           git submodule update --init --recursive --jobs 2
 
-      - name: Check integration patch
+      - name: Verify integration patch
         working-directory: Telegram-iOS
-        run: |
-          git apply --check ../changes.patch
+        run: git apply --check ../changes.patch
 
-      - name: Inspect build configuration
+      - name: Apply Chat Subfolders
+        if: ${{ inputs.apply_patch }}
         working-directory: Telegram-iOS
-        run: |
-          cat versions.json
-          python3 build-system/Make/Make.py --help
+        run: git apply ../changes.patch
 
-      - name: Inspect simulator build requirements
+      - name: Build Telegram for simulator
         working-directory: Telegram-iOS
+        shell: bash
         run: |
-          python3 build-system/Make/Make.py --overrideXcodeVersion build --help
+          set -o pipefail
+          python3 build-system/Make/Make.py \
+            --overrideXcodeVersion \
+            --bazelArguments="--jobs=2" \
+            build \
+            --buildNumber=1 \
+            --configurationPath=build-system/appstore-configuration.json \
+            --xcodeManagedCodesigning \
+            --configuration=debug_sim_arm64 \
+            2>&1 | tee "$RUNNER_TEMP/telegram-build.log"
 
-      - name: Check available storage
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-build-log
+          path: ${{ runner.temp }}/telegram-build.log
+          if-no-files-found: ignore
+
+      - name: Check remaining storage
         if: always()
         run: df -h

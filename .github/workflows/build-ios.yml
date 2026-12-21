@@ -7,36 +7,51 @@ permissions:
   contents: read
 
 jobs:
-  environment-check:
+  build-telegram:
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 180
 
     steps:
-      - name: Check macOS
-        run: sw_vers
+      - name: Checkout concept repository
+        uses: actions/checkout@v4
 
-      - name: Check hardware
+      - name: Select Xcode
         run: |
-          sysctl -n hw.memsize
-          sysctl -n hw.ncpu
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          swift --version
           df -h
 
-      - name: Check Xcode
-        run: |
-          xcodebuild -version
-          ls /Applications | grep Xcode
-
-      - name: Check Swift
-        run: swift --version
-
-      - name: Check simulators
-        run: xcrun simctl list runtimes
-
-      - name: Check Telegram source
+      - name: Download Telegram source
         run: |
           git init Telegram-iOS
           cd Telegram-iOS
           git remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
           git fetch --depth=1 origin 4334a025cfdfcbf10ed5d98d5f07914797e7c19f
           git checkout FETCH_HEAD
+
+      - name: Download dependencies
+        working-directory: Telegram-iOS
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive --jobs 2
+
+      - name: Check integration patch
+        working-directory: Telegram-iOS
+        run: |
+          git apply --check ../changes.patch
+
+      - name: Inspect build configuration
+        working-directory: Telegram-iOS
+        run: |
           cat versions.json
+          python3 build-system/Make/Make.py --help
+
+      - name: Inspect simulator build requirements
+        working-directory: Telegram-iOS
+        run: |
+          python3 build-system/Make/Make.py --overrideXcodeVersion build --help
+
+      - name: Check available storage
+        if: always()
+        run: df -h

@@ -58,7 +58,7 @@ jobs:
           set -o pipefail
           python3 build-system/Make/Make.py \
             --overrideXcodeVersion \
-            --bazelArguments="--jobs=2" \
+            --bazelArguments="--jobs=2 --//Telegram:disableProvisioningProfiles" \
             build \
             --buildNumber=1 \
             --configurationPath=build-system/appstore-configuration.json \

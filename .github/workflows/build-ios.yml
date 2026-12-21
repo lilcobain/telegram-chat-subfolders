@@ -51,6 +51,11 @@ jobs:
         working-directory: Telegram-iOS
         run: git apply ../changes.patch
 
+      - name: Configure simulator build
+        working-directory: Telegram-iOS
+        run: |
+          printf '\nbuild --jobs=2\nbuild --//Telegram:disableProvisioningProfiles\n' >> .bazelrc
+
       - name: Build Telegram for simulator
         working-directory: Telegram-iOS
         shell: bash
@@ -58,7 +63,6 @@ jobs:
           set -o pipefail
           python3 build-system/Make/Make.py \
             --overrideXcodeVersion \
-            --bazelArguments="--jobs=2 --//Telegram:disableProvisioningProfiles" \
             build \
             --buildNumber=1 \
             --configurationPath=build-system/appstore-configuration.json \

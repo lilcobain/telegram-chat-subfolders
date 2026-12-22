@@ -1,0 +1,20 @@
+# Local credentials and build products
+.env
+.env.*
+*.p12
+*.p8
+*.pem
+*.key
+*.mobileprovision
+*.cer
+*.xcuserstate
+xcuserdata/
+local-development.json
+**/local-development.json
+.DS_Store
+DerivedData/
+bazel-*
+*.app/
+*.ipa
+*.log
+__pycache__/

@@ -1,0 +1,15 @@
+diff --git a/submodules/Postbox/AllowedImporters.txt b/submodules/Postbox/AllowedImporters.txt
+index 7bcf2a91c9f173acf10cd4a3b7d06d4edc2e804a..974fd5e03191aaffa2ddac4f8554f3e2a2227619 100644
+--- a/submodules/Postbox/AllowedImporters.txt
++++ b/submodules/Postbox/AllowedImporters.txt
+@@ -18,8 +18,10 @@ submodules/AccountContext/Sources/FetchMediaUtils.swift
+ submodules/AccountContext/Sources/UniversalVideoNode.swift
+ submodules/AvatarNode/Sources/AvatarNode.swift
+ submodules/AvatarNode/Sources/PeerAvatar.swift
++submodules/ChatListUI/Sources/ChatFolderDragCoordinator.swift
+ submodules/ChatListUI/Sources/ChatListController.swift
+ submodules/ChatListUI/Sources/ChatListSearchListPaneNode.swift
++submodules/ChatListUI/Sources/ChatSubfolderItem.swift
+ submodules/ChatListUI/Sources/Node/ChatListNodeLocation.swift
+ submodules/ChatPresentationInterfaceState/Sources/ChatPresentationInterfaceState.swift
+ submodules/DirectMediaImageCache/Sources/DirectMediaImageCache.swift
